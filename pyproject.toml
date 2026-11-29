@@ -17,12 +17,13 @@ dependencies = [
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2"]
+dashboard = ["streamlit>=1.40"]
 
 [project.scripts]
 stockassistant = "stockassistant.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380"]
+dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380", "streamlit>=1.40"]
 
 [build-system]
 requires = ["hatchling"]

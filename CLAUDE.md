@@ -37,7 +37,7 @@ Keep each agent separate and give stages explicit, typed inputs and outputs, so 
 
 The pipeline is implemented end to end in Python (see [README.md](README.md)): all eleven stages, the LangGraph wiring, the CLI, Docker Compose with Postgres + pgvector, and tests that mock the LLM. Paper trading only: nothing places orders.
 
-Defaults for the questions [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) left open: data from `yfinance` behind the `MarketDataProvider` protocol, monthly rebalancing, and no Java dashboard.
+Defaults for the questions [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) left open: data from `yfinance` behind the `MarketDataProvider` protocol, monthly rebalancing, and a Streamlit dashboard prototype instead of a Java one.
 
 Commands (Python 3.12+, `uv`):
 
@@ -48,6 +48,7 @@ Commands (Python 3.12+, `uv`):
 - Types: `uv run pyright` (basic mode; pandas 3's inline types still report false positives, so it is not yet a gate)
 - Offline run: `uv run stockassistant --provider synthetic run --date 2024-06-28 --llm offline`
 - Live run: `ANTHROPIC_API_KEY=... uv run stockassistant run`, then `approve <run-id>` and `monitor`
+- Dashboard: `uv sync --extra dashboard && uv run stockassistant dashboard`
 - Refresh the S&P 500 universe list: `uv run stockassistant update-universe`
 - Backtest: `uv run stockassistant backtest --start 2023-01-01 --end 2025-12-31 [--mode full --llm offline]`
 
@@ -55,6 +56,8 @@ Module layout:
 
 - `src/stockassistant/schemas.py`: every stage contract (frozen, versioned Pydantic models) and the LLM output schemas.
 - `src/stockassistant/stages/<stage>.py`: one module per stage, each a plain `run()` function. Keep LangGraph out of them.
+- `src/stockassistant/service.py`: UI-free actions (run, approve, backtest, monitor) and read models over the journal. The CLI and the dashboard both call it; a future HTTP API should too.
+- `src/stockassistant/dashboard/`: the Streamlit prototype. `app.py` holds only widgets; `views.py` reshapes contracts into tables and has no Streamlit code.
 - `src/stockassistant/graph.py`: the LangGraph wiring, the journal hook and the risk retry loop.
 - `src/stockassistant/agents/<role>/SKILL.md`: one prompt file per agent role with its model and effort in the front matter.
 - `src/stockassistant/llm/`: the Anthropic client, the offline rule-based client and the skill loader.

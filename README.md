@@ -14,7 +14,7 @@ The architecture doc left three questions open. Until you decide otherwise, the 
 | Data provider | Free Yahoo Finance data through `yfinance`, behind the `MarketDataProvider` interface in `src/stockassistant/data/provider.py`. An offline `synthetic` provider is included for tests and demos. | `[data] provider` in `config/default.toml`; add a class implementing the protocol for a paid provider |
 | Rebalance frequency | Monthly | `[run] rebalance_frequency` (`monthly` or `weekly`) |
 | Starting universe | All S&P 500 constituents, from `config/universe/sp500.csv` (ticker, name, GICS sector, date added). Stage 1 filters them by price, liquidity, market cap and history. Refresh the list with `uv run stockassistant update-universe`. | `[data] universe_file` and `[data] tickers` (extra names) |
-| Java dashboard | None | Not started; the journal schema in `db/01-schema.sql` is ready for one later |
+| Dashboard | A Streamlit prototype (below) instead of a Java one. It calls `stockassistant.service`, so a FastAPI + web front end can replace it later without touching the stages | `src/stockassistant/dashboard/` |
 
 ## Quick start
 
@@ -57,6 +57,38 @@ Full-mode backtests also report each analyst lens's hit rate and the judge's ver
 Read the caveats in the output: survivorship bias, no point-in-time fundamentals from `yfinance`,
 and LLM look-ahead on historical dates.
 
+### Dashboard (prototype)
+
+```bash
+uv sync --extra postgres --extra dashboard
+uv run stockassistant dashboard          # opens http://localhost:8501
+```
+
+The sidebar picks the data provider (synthetic or Yahoo) and the agents (free offline rules, or
+Claude when `ANTHROPIC_API_KEY` is set in the shell that started the dashboard), runs stages 1 to 9
+for a date, and selects a journaled run. The tabs show:
+
+- **Portfolio**: target weights, sector mix, the trade plan, skipped trades and risk-limit checks,
+  and a button that records the plan as executed (the same as `approve`).
+- **Signals**: the regime with its evidence, the alpha ranking with each stock's top drivers, and
+  the universe filter's drops.
+- **Agents**: the analysts' views by ticker and each cited report, the portfolio manager's theses,
+  the bull and bear arguments, the devil's advocate, the judge's verdicts, weight changes, the
+  risk officer's cuts, LLM calls per role, and the raw journal entries.
+- **Backtest**: a walk-forward run (quant or full mode) with the equity curve, drawdown, per-regime
+  returns, agent hit rates and caveats.
+- **Monitor**: current holdings and the mark-to-market report with drift and alerts.
+
+It reads and writes the same journal as the CLI (`./runs` or `DATABASE_URL`), so runs made in either
+show up in both. Layering for a later move to an HTTP API:
+
+```
+dashboard/app.py    Streamlit widgets only
+dashboard/views.py  contracts -> tables (no Streamlit; unit-tested)
+service.py          run, approve, backtest, monitor, list_runs, load_run (no UI code; the CLI uses it too)
+graph.py, stages/   unchanged
+```
+
 ### Docker Compose
 
 ```bash
@@ -85,7 +117,9 @@ src/stockassistant/
   schemas.py                 typed, versioned, frozen contracts between stages, and the LLM output schemas
   config.py                  typed settings
   graph.py                   LangGraph wiring of stages 1 to 9, with the risk retry loop
-  cli.py                     run, approve, backtest, monitor
+  cli.py                     run, approve, backtest, monitor, dashboard
+  service.py                 UI-free actions and read models shared by the CLI and the dashboard
+  dashboard/                 Streamlit prototype (app.py) and its table shaping (views.py)
   quant.py                   feature and portfolio-statistics tools
   guardrails.py              injection screen, citation check, weight checks
   data/                      provider protocol, yfinance, synthetic, backtest cache
