@@ -1,4 +1,4 @@
-"""Command line entry point: ``stockassistant run | backtest | monitor | approve``."""
+"""Command line entry point: ``stockassistant run | approve | backtest | monitor | dashboard``."""
 
 from __future__ import annotations
 
@@ -9,33 +9,23 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from stockassistant.config import Settings, load_settings
-from stockassistant.data import make_provider
-from stockassistant.llm import make_llm
-from stockassistant.memory import make_journal
+from stockassistant import service
+from stockassistant.config import Settings
 from stockassistant.memory.journal import Journal
 from stockassistant.schemas import Holdings, RebalancePlan
 from stockassistant.stages.data_universe import DataQualityError
 
 
 def _settings(args: argparse.Namespace) -> Settings:
-    s = load_settings(args.config)
-    data = s.data.model_copy(update={"provider": args.provider}) if args.provider else s.data
-    llm = s.llm.model_copy(update={"provider": args.llm}) if getattr(args, "llm", None) else s.llm
-    return s.model_copy(update={"data": data, "llm": llm})
+    return service.load(args.config, args.provider, getattr(args, "llm", None))
 
 
 def _journal(s: Settings) -> Journal:
-    return make_journal(s.database_url, s.run.journal_dir)
+    return service.open_journal(s)
 
 
 def current_holdings(journal: Journal, s: Settings, path: str | None) -> Holdings:
-    if path:
-        return Holdings.model_validate_json(Path(path).read_text())
-    entries = journal.history("holdings", limit=1)
-    if entries:
-        return Holdings.model_validate(entries[0].payload)
-    return Holdings(cash=s.run.portfolio_value)
+    return service.current_holdings(journal, s, path)
 
 
 def _print_plan(plan: RebalancePlan) -> None:
@@ -53,14 +43,11 @@ def _print_plan(plan: RebalancePlan) -> None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    from stockassistant.graph import Deps, run_pipeline
-
     s = _settings(args)
     journal = _journal(s)
     holdings = current_holdings(journal, s, args.holdings)
-    deps = Deps(settings=s, provider=make_provider(s), llm=make_llm(s), journal=journal, holdings=holdings)
     try:
-        result = run_pipeline(args.date, deps)
+        result = service.run_pipeline(args.date, s, journal, holdings)
     except DataQualityError as exc:
         print(f"Run stopped by the data-quality guardrail: {exc}", file=sys.stderr)
         return 3
@@ -73,34 +60,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_approve(args: argparse.Namespace) -> int:
     s = _settings(args)
-    journal = _journal(s)
-    plans = [e for e in journal.history("plan", limit=500) if e.run_id == args.run_id]
-    if not plans:
-        print(f"no plan found for run {args.run_id}", file=sys.stderr)
+    try:
+        new = service.approve_run(_journal(s), s, args.run_id)
+    except service.ApprovalError as exc:
+        print(exc, file=sys.stderr)
         return 1
-    if any(e.run_id == args.run_id for e in journal.history("approval", limit=500)):
-        print(f"run {args.run_id} is already approved", file=sys.stderr)
-        return 1
-    plan = RebalancePlan.model_validate(plans[0].payload).model_copy(update={"status": "approved"})
-    holdings = current_holdings(journal, s, None)
-    shares, cash = dict(holdings.shares), holdings.cash
-    for o in plan.orders:
-        signed = o.shares if o.side == "buy" else -o.shares
-        shares[o.ticker] = shares.get(o.ticker, 0.0) + signed
-        cash -= signed * o.est_price + o.est_cost
-    new = Holdings(cash=round(cash, 2), shares={t: n for t, n in shares.items() if n})
-    journal.record(args.run_id, plan.as_of, "approval", {"plan": plan.model_dump(mode="json")})
-    journal.record(args.run_id, plan.as_of, "holdings", new.model_dump(mode="json"))
     print(f"Recorded run {args.run_id} as executed. Holdings: {new.model_dump_json()}")
     return 0
 
 
 def cmd_backtest(args: argparse.Namespace) -> int:
-    from stockassistant.stages.backtest import run_backtest
-
-    s = _settings(args)
-    llm = make_llm(s) if args.mode == "full" else None
-    report, agent_eval = run_backtest(args.start, args.end, s, make_provider(s), args.mode, llm)
+    report, agent_eval = service.backtest(args.start, args.end, _settings(args), args.mode)
     out = {
         "backtest": report.model_dump(mode="json"),
         "agent_eval": agent_eval.model_dump(mode="json") if agent_eval else None,
@@ -113,18 +83,29 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 
 def cmd_monitor(args: argparse.Namespace) -> int:
-    from stockassistant.stages import monitor
-
     s = _settings(args)
-    journal = _journal(s)
-    llm = make_llm(s) if args.summarize else None
-    report = monitor.run(args.date, journal, make_provider(s), s, llm)
+    report = service.monitor(args.date, s, _journal(s), args.summarize)
     if report is None:
         print("No plan in the journal yet. Run the pipeline first.")
         return 1
-    journal.record(f"monitor-{args.date}", args.date, "monitoring", report.model_dump(mode="json"))
     print(report.model_dump_json(indent=2))
     return 0
+
+
+def cmd_dashboard(args: argparse.Namespace) -> int:
+    """Start the Streamlit dashboard (needs the ``dashboard`` extra)."""
+    import subprocess
+
+    try:
+        import streamlit  # noqa: F401
+    except ImportError:
+        print("Streamlit is not installed. Run: uv sync --extra dashboard", file=sys.stderr)
+        return 1
+    app = Path(__file__).with_name("dashboard") / "app.py"
+    cmd = [sys.executable, "-m", "streamlit", "run", str(app), "--server.port", str(args.port)]
+    if args.config:
+        cmd += ["--", "--config", args.config]
+    return subprocess.call(cmd)
 
 
 def cmd_update_universe(args: argparse.Namespace) -> int:
@@ -176,6 +157,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     u = sub.add_parser("update-universe", help="refresh the S&P 500 constituent list in the universe file")
     u.set_defaults(func=cmd_update_universe)
+
+    d = sub.add_parser("dashboard", help="open the Streamlit dashboard in the browser")
+    d.add_argument("--port", type=int, default=8501)
+    d.set_defaults(func=cmd_dashboard)
     return p
 
 

@@ -33,6 +33,10 @@ class Journal(Protocol):
         """Entries for ``stage`` with ``known_at <= known_before``, newest first."""
         ...
 
+    def run_entries(self, run_id: str) -> list[JournalEntry]:
+        """Every entry of one run, in the order it was recorded."""
+        ...
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -66,6 +70,13 @@ class FileJournal:
         out.sort(key=lambda e: (e.known_at, e.recorded_at), reverse=True)
         return out[:limit]
 
+    def run_entries(self, run_id: str) -> list[JournalEntry]:
+        if not self.path.exists():
+            return []
+        with self.path.open(encoding="utf-8") as fh:
+            entries = [JournalEntry.model_validate_json(line) for line in fh if line.strip()]
+        return sorted((e for e in entries if e.run_id == run_id), key=lambda e: e.recorded_at)
+
 
 class MemoryJournal:
     """In-process journal for backtests and tests."""
@@ -90,6 +101,9 @@ class MemoryJournal:
         out = [e for e in self.entries if e.stage == stage and (known_before is None or e.known_at <= known_before)]
         out.sort(key=lambda e: (e.known_at, e.recorded_at), reverse=True)
         return out[:limit]
+
+    def run_entries(self, run_id: str) -> list[JournalEntry]:
+        return sorted((e for e in self.entries if e.run_id == run_id), key=lambda e: e.recorded_at)
 
 
 class PostgresJournal:
@@ -116,6 +130,18 @@ class PostgresJournal:
                 "WHERE stage = %s AND (%s::date IS NULL OR known_at <= %s::date) "
                 "ORDER BY known_at DESC, recorded_at DESC LIMIT %s",
                 (stage, known_before, known_before, limit),
+            )
+            return [
+                JournalEntry(run_id=r[0], known_at=r[1], stage=r[2], recorded_at=r[3], payload=r[4])
+                for r in cur.fetchall()
+            ]
+
+    def run_entries(self, run_id: str) -> list[JournalEntry]:
+        with self._conn.cursor() as cur:
+            cur.execute(
+                "SELECT run_id, known_at, stage, recorded_at, payload FROM journal_entries "
+                "WHERE run_id = %s ORDER BY recorded_at",
+                (run_id,),
             )
             return [
                 JournalEntry(run_id=r[0], known_at=r[1], stage=r[2], recorded_at=r[3], payload=r[4])
